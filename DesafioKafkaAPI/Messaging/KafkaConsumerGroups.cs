@@ -5,5 +5,7 @@ namespace DesafioKafkaAPI.Messaging
     public static class KafkaConsumerGroups
     {
         public const string Notificacao = "notificacao";
+        public const string Estoque = "estoque";
+        public const string Pagamento = "pagamento";
     }
 }

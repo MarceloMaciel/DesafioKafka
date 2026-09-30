@@ -22,6 +22,8 @@ namespace DesafioKafkaAPI
 
             builder.Services.AddSingleton<IKafkaProducer, KafkaProducer>();
             builder.Services.AddHostedService<NotificacaoConsumer>();
+            builder.Services.AddHostedService<EstoqueConsumer>();
+            builder.Services.AddHostedService<PagamentoConsumer>();
 
             var app = builder.Build();
 
