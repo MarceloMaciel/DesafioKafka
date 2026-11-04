@@ -33,4 +33,18 @@ services:
       kafka:
         condition: service_healthy
 
-# Seq entra na Fase 6 (observabilidade), conforme o brief.
+  # Fase 6: logs estruturados pesquisáveis. UI e ingestão na mesma porta: http://localhost:5341
+  seq:
+    image: datalust/seq:latest
+    container_name: pedidos-seq
+    ports:
+      - "5341:80"
+    environment:
+      ACCEPT_EULA: "Y"
+      # Só para estudo local: sem tela de login/senha de admin. Nunca usar assim fora da sua máquina.
+      SEQ_FIRSTRUN_NOAUTHENTICATION: "true"
+    volumes:
+      - seq-data:/data
+
+volumes:
+  seq-data:

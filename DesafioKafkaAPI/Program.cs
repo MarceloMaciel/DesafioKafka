@@ -2,6 +2,7 @@ using DesafioKafkaAPI.Consumers;
 using DesafioKafkaAPI.Data;
 using DesafioKafkaAPI.Messaging;
 using DesafioKafkaAPI.Orders;
+using Serilog;
 
 namespace DesafioKafkaAPI
 {
@@ -11,6 +12,11 @@ namespace DesafioKafkaAPI
         {
             var builder = WebApplication.CreateBuilder(args);
 
+            // Serilog configurado pelo appsettings.json (Console + Seq). Se o Seq estiver fora do ar, o sink
+            // só descarta/avisa em silêncio — a app não quebra.
+            builder.Host.UseSerilog((context, configuration) =>
+                configuration.ReadFrom.Configuration(context.Configuration));
+
             // Add services to the container.
 
             builder.Services.AddControllers();
@@ -19,6 +25,7 @@ namespace DesafioKafkaAPI
 
             builder.Services.AddSingleton<IDbConnectionFactory, SqliteConnectionFactory>();
             builder.Services.AddScoped<IOrderRepository, OrderRepository>();
+            builder.Services.AddSingleton<IProcessedOrderStore, ProcessedOrderStore>();
 
             builder.Services.AddSingleton<IKafkaProducer, KafkaProducer>();
             builder.Services.AddHostedService<NotificacaoConsumer>();
@@ -42,6 +49,8 @@ namespace DesafioKafkaAPI
                     options.SwaggerEndpoint("/openapi/v1.json", "DesafioKafkaAPI v1");
                 });
             }
+
+            app.UseSerilogRequestLogging();
 
             app.UseHttpsRedirection();
 

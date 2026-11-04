@@ -4,29 +4,94 @@ using DesafioKafkaAPI.Messaging;
 
 namespace DesafioKafkaAPI.Consumers
 {
-    // Fase 4: simula reserva de estoque. Ainda sem retry/DLQ — isso entra na Fase 5 (§3.6).
+    // Simula reserva de estoque, com retry em processo + DLQ (§3.6).
+    // Retry em processo = rápido, na mesma instância. Esgotadas as tentativas, a mensagem vai pra
+    // order-created.DLQ e o offset é commitado (o handler retorna normalmente) para não travar a partição.
     public class EstoqueConsumer : KafkaConsumerBase
     {
-        private readonly ILogger<EstoqueConsumer> _logger;
+        // Produto "amaldiçoado": reserva SEMPRE estoura — é o gatilho para ver retry + DLQ funcionando.
+        public const string ProdutoAmaldicoado = "SKU-CURSED";
 
-        public EstoqueConsumer(IConfiguration configuration, ILogger<EstoqueConsumer> logger)
+        private const int MaxAttempts = 3;
+        private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(500);
+
+        private readonly ILogger<EstoqueConsumer> _logger;
+        private readonly IKafkaProducer _producer;
+
+        public EstoqueConsumer(IConfiguration configuration, ILogger<EstoqueConsumer> logger, IKafkaProducer producer)
             : base(configuration, logger)
         {
             _logger = logger;
+            _producer = producer;
         }
 
         protected override string Topic => KafkaTopics.OrderCreated;
         protected override string GroupId => KafkaConsumerGroups.Estoque;
 
-        protected override Task HandleMessageAsync(string key, string value, CancellationToken cancellationToken)
+        protected override async Task HandleMessageAsync(string key, string value, CancellationToken cancellationToken)
         {
             var order = JsonSerializer.Deserialize<OrderCreated>(value);
+            if (order is null)
+            {
+                return;
+            }
 
-            _logger.LogInformation(
-                "Estoque reservado (fake) — pedido {OrderId} do cliente {CustomerId} processado por {Consumer}",
-                order?.OrderId, order?.CustomerId, nameof(EstoqueConsumer));
+            Exception? lastError = null;
 
-            return Task.CompletedTask;
+            for (var attempt = 1; attempt <= MaxAttempts; attempt++)
+            {
+                try
+                {
+                    ReserveStock(order);
+
+                    _logger.LogInformation(
+                        "Estoque reservado (fake) — pedido {OrderId} do cliente {CustomerId} processado por {Consumer} na tentativa {Attempt}",
+                        order.OrderId, order.CustomerId, nameof(EstoqueConsumer), attempt);
+                    return;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    lastError = ex;
+                    _logger.LogWarning(ex,
+                        "Falha ao reservar estoque do pedido {OrderId} (tentativa {Attempt}/{MaxAttempts})",
+                        order.OrderId, attempt, MaxAttempts);
+
+                    if (attempt < MaxAttempts)
+                    {
+                        await Task.Delay(RetryDelay, cancellationToken);
+                    }
+                }
+            }
+
+            await SendToDeadLetterQueueAsync(key, value, order, lastError!, cancellationToken);
+        }
+
+        private static void ReserveStock(OrderCreated order)
+        {
+            if (order.Items.Any(item => item.ProductId == ProdutoAmaldicoado))
+            {
+                throw new InvalidOperationException($"Estoque indisponível para o produto {ProdutoAmaldicoado}");
+            }
+        }
+
+        private async Task SendToDeadLetterQueueAsync(
+            string key, string value, OrderCreated order, Exception error, CancellationToken cancellationToken)
+        {
+            var headers = new Dictionary<string, string>
+            {
+                ["x-error-reason"] = error.Message,
+                ["x-error-type"] = error.GetType().Name,
+                ["x-attempts"] = MaxAttempts.ToString(),
+                ["x-original-topic"] = Topic,
+                ["x-failed-consumer"] = GroupId
+            };
+
+            // Mesma chave e mesmo valor da mensagem original; o motivo da falha vai nos headers.
+            await _producer.PublishAsync(KafkaTopics.OrderCreatedDlq, key, value, headers, cancellationToken);
+
+            _logger.LogError(
+                "Pedido {OrderId} enviado para a DLQ {Dlq} após {MaxAttempts} tentativas: {Reason}",
+                order.OrderId, KafkaTopics.OrderCreatedDlq, MaxAttempts, error.Message);
         }
     }
 }

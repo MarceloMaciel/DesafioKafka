@@ -28,9 +28,23 @@ namespace DesafioKafkaAPI.Messaging
             _producer = new ProducerBuilder<string, string>(config).Build();
         }
 
-        public async Task PublishAsync(string topic, string key, string value, CancellationToken cancellationToken = default)
+        public async Task PublishAsync(
+            string topic,
+            string key,
+            string value,
+            IReadOnlyDictionary<string, string>? headers = null,
+            CancellationToken cancellationToken = default)
         {
             var message = new Message<string, string> { Key = key, Value = value };
+
+            if (headers is not null)
+            {
+                message.Headers = new Headers();
+                foreach (var (headerKey, headerValue) in headers)
+                {
+                    message.Headers.Add(headerKey, System.Text.Encoding.UTF8.GetBytes(headerValue));
+                }
+            }
 
             var result = await _producer.ProduceAsync(topic, message, cancellationToken);
 

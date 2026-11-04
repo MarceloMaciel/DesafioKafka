@@ -21,6 +21,12 @@ namespace DesafioKafkaAPI.Data
                     CreatedAt TEXT NOT NULL,
                     ItemsJson TEXT NOT NULL
                 );
+
+                -- Idempotência do consumer de Pagamento (Fase 5): OrderIds cujo efeito já foi aplicado.
+                CREATE TABLE IF NOT EXISTS ProcessedOrders (
+                    OrderId TEXT PRIMARY KEY,
+                    ProcessedAt TEXT NOT NULL
+                );
                 """;
             createTableCommand.ExecuteNonQuery();
         }
