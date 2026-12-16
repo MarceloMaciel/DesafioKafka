@@ -29,6 +29,23 @@ services:
     environment:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:19092
+      # Com o Schema Registry configurado, a UI decodifica as mensagens Avro e mostra como JSON legível.
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: http://schema-registry:8081
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # Fase 7: guarda os schemas Avro (subjects "<tópico>-value") e checa a compatibilidade quando eles mudam.
+  # Ele próprio guarda tudo num tópico interno do Kafka (_schemas). API REST em http://localhost:8081
+  schema-registry:
+    image: confluentinc/cp-schema-registry:latest
+    container_name: pedidos-schema-registry
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:19092
     depends_on:
       kafka:
         condition: service_healthy
@@ -46,5 +63,38 @@ services:
     volumes:
       - seq-data:/data
 
+  # Fase 7: a própria API em container. Fica no profile "app" para NÃO subir com o "docker compose up -d"
+  # de sempre: o dia a dia continua sendo infra no Docker + API pelo Visual Studio / dotnet run.
+  #   docker compose --profile app up -d --build                 -> 1 réplica
+  #   docker compose --profile app up -d --build --scale api=2   -> 2 réplicas dividindo as partições
+  api:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: DesafioKafkaAPI/Dockerfile
+    # Sem container_name e com faixa de portas: cada réplica pega uma porta livre (5101, 5102, 5103).
+    ports:
+      - "5101-5103:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development   # liga o Swagger
+      # Dentro da rede do compose os serviços se acham pelo nome, não por localhost.
+      Kafka__BootstrapServers: kafka:19092
+      SchemaRegistry__Url: http://schema-registry:8081
+      Serilog__WriteTo__1__Args__serverUrl: http://seq
+      OpenTelemetry__OtlpTracesEndpoint: http://seq/ingest/otlp/v1/traces
+      # SQLite num volume compartilhado entre as réplicas: só funciona porque estão no mesmo host Docker.
+      # É atalho de estudo — em produção cada serviço teria um banco de verdade (Postgres etc.).
+      ConnectionStrings__Default: Data Source=/app/data/pedidos.db
+    volumes:
+      - api-data:/app/data
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_started
+      seq:
+        condition: service_started
+
 volumes:
   seq-data:
+  api-data:
