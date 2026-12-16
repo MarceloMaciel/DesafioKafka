@@ -1,4 +1,4 @@
-### API local (Visual Studio / dotnet run). Rodando em container, troque para http://localhost:5101 (ou 5102, 5103).
+### API local (Visual Studio / dotnet run). Rodando em container, troque para http://localhost:5101.
 @host = http://localhost:5261
 
 ### Pedido normal: passa pelos três consumers

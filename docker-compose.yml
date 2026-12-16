@@ -65,16 +65,19 @@ services:
 
   # Fase 7: a própria API em container. Fica no profile "app" para NÃO subir com o "docker compose up -d"
   # de sempre: o dia a dia continua sendo infra no Docker + API pelo Visual Studio / dotnet run.
-  #   docker compose --profile app up -d --build                 -> 1 réplica
-  #   docker compose --profile app up -d --build --scale api=2   -> 2 réplicas dividindo as partições
-  api:
+  #   docker compose --profile app up -d --build                                   -> API em http://localhost:5101
+  #   docker compose --profile app up -d --build --scale api-replica=2             -> + 2 réplicas dividindo as partições
+  api: &api
     profiles: ["app"]
     build:
       context: .
       dockerfile: DesafioKafkaAPI/Dockerfile
-    # Sem container_name e com faixa de portas: cada réplica pega uma porta livre (5101, 5102, 5103).
+    image: desafiokafka-api
+    # Porta FIXA: o Swagger fica sempre em http://localhost:5101/swagger.
     ports:
-      - "5101-5103:8080"
+      - "5101:8080"
+    # Se a app cair (ex.: Kafka recém-criado ainda instável), o Docker sobe de novo sozinho.
+    restart: unless-stopped
     environment:
       ASPNETCORE_ENVIRONMENT: Development   # liga o Swagger
       # Dentro da rede do compose os serviços se acham pelo nome, não por localhost.
@@ -93,6 +96,17 @@ services:
       schema-registry:
         condition: service_started
       seq:
+        condition: service_started
+
+  # Réplicas extras para o exercício de escalabilidade: a mesma imagem e os mesmos GroupIds da "api", mas SEM
+  # porta publicada (assim não brigam pela 5101). Os pedidos entram pela "api"; o processamento é dividido
+  # entre todas as instâncias, porque o Kafka reparte as partições dentro de cada GroupId.
+  api-replica:
+    <<: *api
+    ports: []
+    scale: 0   # não sobe por padrão; só com --scale api-replica=N
+    depends_on:
+      api:
         condition: service_started
 
 volumes:

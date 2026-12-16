@@ -83,7 +83,14 @@ namespace DesafioKafkaAPI.Messaging
                         _logger.LogError(ex,
                             "Mensagem ilegível descartada em {Topic} partição {Partition} offset {Offset} ({GroupId})",
                             Topic, ex.ConsumerRecord.Partition.Value, ex.ConsumerRecord.Offset.Value, GroupId);
-                        consumer.Commit([new TopicPartitionOffset(ex.ConsumerRecord.TopicPartition, ex.ConsumerRecord.Offset + 1)]);
+                        try
+                        {
+                            consumer.Commit([new TopicPartitionOffset(ex.ConsumerRecord.TopicPartition, ex.ConsumerRecord.Offset + 1)]);
+                        }
+                        catch (KafkaException commitError)
+                        {
+                            _logger.LogWarning(commitError, "Não foi possível commitar o descarte ({GroupId})", GroupId);
+                        }
                         continue;
                     }
                     catch (ConsumeException ex)
@@ -126,12 +133,12 @@ namespace DesafioKafkaAPI.Messaging
                             "Falha ao processar offset {Offset} da partição {Partition} ({GroupId}); será reentregue em {Delay}s",
                             result.Offset.Value, result.Partition.Value, GroupId, RedeliveryDelay.TotalSeconds);
 
-                        consumer.Seek(result.TopicPartitionOffset);
+                        TrySeek(consumer, result);
                         await Task.Delay(RedeliveryDelay, stoppingToken);
                         continue;
                     }
 
-                    consumer.Commit(result);
+                    TryCommit(consumer, result);
                 }
             }
             catch (OperationCanceledException)
@@ -142,6 +149,39 @@ namespace DesafioKafkaAPI.Messaging
             {
                 consumer.Close();
                 _logger.LogInformation("Consumer {GroupId} encerrado", GroupId);
+            }
+        }
+
+        // Commit e Seek podem falhar por motivos passageiros do broker (rebalanceamento em andamento, coordenador
+        // ainda carregando num Kafka recém-criado). Sem este try, a exceção derrubaria o BackgroundService e, com
+        // ele, a app inteira. Se o commit falhar, o pior caso é reprocessar a mensagem: at-least-once, e o
+        // Pagamento é idempotente.
+        private void TryCommit(IConsumer<string, TValue> consumer, ConsumeResult<string, TValue> result)
+        {
+            try
+            {
+                consumer.Commit(result);
+            }
+            catch (KafkaException ex)
+            {
+                _logger.LogWarning(ex,
+                    "Não foi possível commitar o offset {Offset} da partição {Partition} ({GroupId}); a mensagem pode ser reprocessada",
+                    result.Offset.Value, result.Partition.Value, GroupId);
+            }
+        }
+
+        private void TrySeek(IConsumer<string, TValue> consumer, ConsumeResult<string, TValue> result)
+        {
+            try
+            {
+                consumer.Seek(result.TopicPartitionOffset);
+            }
+            catch (KafkaException ex)
+            {
+                // Típico: a partição foi para outra instância no meio do caminho. Quem assumir lê do último commit.
+                _logger.LogWarning(ex,
+                    "Não foi possível voltar ao offset {Offset} da partição {Partition} ({GroupId})",
+                    result.Offset.Value, result.Partition.Value, GroupId);
             }
         }
     }
