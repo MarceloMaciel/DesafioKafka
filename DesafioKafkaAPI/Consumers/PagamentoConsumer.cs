@@ -1,4 +1,4 @@
-using System.Text.Json;
+using Confluent.SchemaRegistry;
 using DesafioKafkaAPI.Contracts;
 using DesafioKafkaAPI.Data;
 using DesafioKafkaAPI.Messaging;
@@ -7,7 +7,7 @@ namespace DesafioKafkaAPI.Consumers
 {
     // Simula autorização de pagamento: ~20% de falha aleatória + idempotência por OrderId (§3.7/§3.8).
     // Laboratório de at-least-once vs exactly-once: o Kafka entrega ao menos uma vez; o store garante efeito único.
-    public class PagamentoConsumer : KafkaConsumerBase
+    public class PagamentoConsumer : KafkaConsumerBase<OrderCreated>
     {
         private const double FailureRate = 0.2;
 
@@ -16,9 +16,10 @@ namespace DesafioKafkaAPI.Consumers
 
         public PagamentoConsumer(
             IConfiguration configuration,
+            ISchemaRegistryClient schemaRegistry,
             ILogger<PagamentoConsumer> logger,
             IProcessedOrderStore processedOrderStore)
-            : base(configuration, logger)
+            : base(configuration, schemaRegistry, logger)
         {
             _logger = logger;
             _processedOrderStore = processedOrderStore;
@@ -27,13 +28,8 @@ namespace DesafioKafkaAPI.Consumers
         protected override string Topic => KafkaTopics.OrderCreated;
         protected override string GroupId => KafkaConsumerGroups.Pagamento;
 
-        protected override async Task HandleMessageAsync(string key, string value, CancellationToken cancellationToken)
+        protected override async Task HandleMessageAsync(string key, OrderCreated order, CancellationToken cancellationToken)
         {
-            var order = JsonSerializer.Deserialize<OrderCreated>(value);
-            if (order is null)
-            {
-                return;
-            }
 
             // 1) Idempotência: já aplicamos o efeito deste pedido? Então só ignora (e o offset é commitado).
             if (await _processedOrderStore.ExistsAsync(order.OrderId))

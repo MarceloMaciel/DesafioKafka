@@ -1,4 +1,3 @@
-using System.Text.Json;
 using DesafioKafkaAPI.Contracts;
 using DesafioKafkaAPI.Messaging;
 using DesafioKafkaAPI.Orders;
@@ -11,10 +10,10 @@ namespace DesafioKafkaAPI.Controllers
     public class OrdersController : ControllerBase
     {
         private readonly IOrderRepository _orderRepository;
-        private readonly IKafkaProducer _kafkaProducer;
+        private readonly IKafkaProducer<OrderCreated> _kafkaProducer;
         private readonly ILogger<OrdersController> _logger;
 
-        public OrdersController(IOrderRepository orderRepository, IKafkaProducer kafkaProducer, ILogger<OrdersController> logger)
+        public OrdersController(IOrderRepository orderRepository, IKafkaProducer<OrderCreated> kafkaProducer, ILogger<OrdersController> logger)
         {
             _orderRepository = orderRepository;
             _kafkaProducer = kafkaProducer;
@@ -35,11 +34,20 @@ namespace DesafioKafkaAPI.Controllers
                 "Pedido {OrderId} do cliente {CustomerId} criado com {ItemCount} item(ns)",
                 order.OrderId, order.CustomerId, order.Items.Count);
 
-            var orderCreated = new OrderCreated(order.OrderId, order.CustomerId, order.CreatedAt, order.Items);
-            var payload = JsonSerializer.Serialize(orderCreated);
+            // Evento em Avro (classe gerada de Contracts/Avro/OrderCreated.avsc): o contrato fica registrado
+            // no Schema Registry e o consumer não depende de "adivinhar" o formato do JSON.
+            var orderCreated = new OrderCreated
+            {
+                OrderId = order.OrderId,
+                CustomerId = order.CustomerId,
+                CreatedAt = order.CreatedAt,
+                Items = order.Items
+                    .Select(item => new OrderCreatedItem { ProductId = item.ProductId, Quantity = item.Quantity })
+                    .ToList()
+            };
 
             // Chave = OrderId (§3.4): garante que mensagens do mesmo pedido caiam sempre na mesma partição.
-            await _kafkaProducer.PublishAsync(KafkaTopics.OrderCreated, order.OrderId.ToString(), payload, cancellationToken: cancellationToken);
+            await _kafkaProducer.PublishAsync(KafkaTopics.OrderCreated, order.OrderId.ToString(), orderCreated, cancellationToken: cancellationToken);
 
             return Accepted(new { orderId = order.OrderId });
         }

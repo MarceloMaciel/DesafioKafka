@@ -1,18 +1,25 @@
+using System.Diagnostics;
 using Confluent.Kafka;
+using Confluent.Kafka.SyncOverAsync;
+using Confluent.SchemaRegistry;
+using Confluent.SchemaRegistry.Serdes;
 
 namespace DesafioKafkaAPI.Messaging
 {
     // Base reutilizável dos consumers — evolução do loop Subscribe/Consume(token)/Close() do
     // KafkaConsumer original (KafkaEstudoInicial), agora como BackgroundService (§3.5).
     // Cada consumer concreto só implementa "o que fazer com o evento" (HandleMessageAsync).
-    public abstract class KafkaConsumerBase : BackgroundService
+    // Fase 7: genérico no tipo do valor (Avro via Schema Registry) e com tracing distribuído.
+    public abstract class KafkaConsumerBase<TValue> : BackgroundService where TValue : class
     {
         private readonly IConfiguration _configuration;
+        private readonly ISchemaRegistryClient _schemaRegistry;
         private readonly ILogger _logger;
 
-        protected KafkaConsumerBase(IConfiguration configuration, ILogger logger)
+        protected KafkaConsumerBase(IConfiguration configuration, ISchemaRegistryClient schemaRegistry, ILogger logger)
         {
             _configuration = configuration;
+            _schemaRegistry = schemaRegistry;
             _logger = logger;
         }
 
@@ -23,7 +30,7 @@ namespace DesafioKafkaAPI.Messaging
         private static readonly TimeSpan RedeliveryDelay = TimeSpan.FromSeconds(1);
 
         // Se retornar normalmente, a mensagem é commitada; se lançar, é reentregue (ver ConsumeLoopAsync).
-        protected abstract Task HandleMessageAsync(string key, string value, CancellationToken cancellationToken);
+        protected abstract Task HandleMessageAsync(string key, TValue value, CancellationToken cancellationToken);
 
         protected override Task ExecuteAsync(CancellationToken stoppingToken)
         {
@@ -41,7 +48,22 @@ namespace DesafioKafkaAPI.Messaging
                 EnableAutoCommit = false // commit manual após processar -> semântica at-least-once (§3.5)
             };
 
-            using var consumer = new ConsumerBuilder<string, string>(config).Build();
+            // O deserializer Avro é assíncrono (busca o schema pelo id no Schema Registry, com cache);
+            // AsSyncOverAsync() adapta para o Consume() síncrono.
+            using var consumer = new ConsumerBuilder<string, TValue>(config)
+                .SetValueDeserializer(new AvroDeserializer<TValue>(_schemaRegistry).AsSyncOverAsync())
+                // Escalabilidade horizontal (§3.10): com várias instâncias no mesmo GroupId, o Kafka divide as
+                // partições entre elas. Estes logs mostram o rebalanceamento acontecendo.
+                .SetPartitionsAssignedHandler((_, partitions) =>
+                    _logger.LogInformation(
+                        "Rebalanceamento: {GroupId} recebeu as partições {Partitions} de {Topic}",
+                        GroupId, string.Join(", ", partitions.Select(p => p.Partition.Value)), Topic))
+                .SetPartitionsRevokedHandler((_, partitions) =>
+                    _logger.LogInformation(
+                        "Rebalanceamento: {GroupId} devolveu as partições {Partitions} de {Topic}",
+                        GroupId, string.Join(", ", partitions.Select(p => p.Partition.Value)), Topic))
+                .Build();
+
             consumer.Subscribe(Topic);
             _logger.LogInformation("Consumer {GroupId} inscrito em {Topic}, aguardando eventos", GroupId, Topic);
 
@@ -49,10 +71,20 @@ namespace DesafioKafkaAPI.Messaging
             {
                 while (!stoppingToken.IsCancellationRequested)
                 {
-                    ConsumeResult<string, string>? result;
+                    ConsumeResult<string, TValue>? result;
                     try
                     {
                         result = consumer.Consume(stoppingToken);
+                    }
+                    catch (ConsumeException ex) when (ex.Error.Code is ErrorCode.Local_ValueDeserialization)
+                    {
+                        // Mensagem que não é Avro válido (ex.: JSON antigo, de antes da Fase 7). Não há o que
+                        // reprocessar: commita o offset dela e segue, senão a partição trava para sempre.
+                        _logger.LogError(ex,
+                            "Mensagem ilegível descartada em {Topic} partição {Partition} offset {Offset} ({GroupId})",
+                            Topic, ex.ConsumerRecord.Partition.Value, ex.ConsumerRecord.Offset.Value, GroupId);
+                        consumer.Commit([new TopicPartitionOffset(ex.ConsumerRecord.TopicPartition, ex.ConsumerRecord.Offset + 1)]);
+                        continue;
                     }
                     catch (ConsumeException ex)
                     {
@@ -64,6 +96,10 @@ namespace DesafioKafkaAPI.Messaging
                     {
                         continue;
                     }
+
+                    // Continua o trace que o producer começou (header traceparent). Os logs abaixo herdam o
+                    // TraceId, então no Seq dá pra ir do log para o trace e vice-versa.
+                    using var activity = KafkaTracing.StartConsume(result, GroupId);
 
                     // Scope: toda linha de log durante o processamento ganha estas propriedades (no Seq, dá pra
                     // filtrar por OrderId e ver o pedido atravessando os três consumers). A chave Kafka é o OrderId.
@@ -85,6 +121,7 @@ namespace DesafioKafkaAPI.Messaging
                         // Redelivery via Kafka (§3.6): não commita e volta o ponteiro para este offset, então o
                         // próximo Consume() devolve a MESMA mensagem. Sem isso, o commit do offset seguinte
                         // "pularia" a falha silenciosamente. Quem quiser retry/DLQ próprio trata dentro do handler.
+                        activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
                         _logger.LogWarning(ex,
                             "Falha ao processar offset {Offset} da partição {Partition} ({GroupId}); será reentregue em {Delay}s",
                             result.Offset.Value, result.Partition.Value, GroupId, RedeliveryDelay.TotalSeconds);

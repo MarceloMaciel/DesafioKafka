@@ -1,0 +1,25 @@
+{
+  "type": "record",
+  "name": "OrderCreated",
+  "namespace": "DesafioKafkaAPI.Contracts",
+  "doc": "Evento publicado em order-created quando a API aceita um pedido. Fonte de verdade do contrato: a classe C# é gerada a partir deste arquivo (ver README em Contracts/Avro).",
+  "fields": [
+    { "name": "OrderId", "type": { "type": "string", "logicalType": "uuid" } },
+    { "name": "CustomerId", "type": "int" },
+    { "name": "CreatedAt", "type": { "type": "long", "logicalType": "timestamp-millis" } },
+    {
+      "name": "Items",
+      "type": {
+        "type": "array",
+        "items": {
+          "type": "record",
+          "name": "OrderCreatedItem",
+          "fields": [
+            { "name": "ProductId", "type": "string" },
+            { "name": "Quantity", "type": "int" }
+          ]
+        }
+      }
+    }
+  ]
+}

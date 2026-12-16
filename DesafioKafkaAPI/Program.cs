@@ -1,7 +1,11 @@
+using Confluent.SchemaRegistry;
 using DesafioKafkaAPI.Consumers;
 using DesafioKafkaAPI.Data;
 using DesafioKafkaAPI.Messaging;
 using DesafioKafkaAPI.Orders;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using Serilog;
 
 namespace DesafioKafkaAPI
@@ -14,8 +18,27 @@ namespace DesafioKafkaAPI
 
             // Serilog configurado pelo appsettings.json (Console + Seq). Se o Seq estiver fora do ar, o sink
             // só descarta/avisa em silêncio — a app não quebra.
-            builder.Host.UseSerilog((context, configuration) =>
-                configuration.ReadFrom.Configuration(context.Configuration));
+            // "Instance" diferencia as réplicas quando a app roda escalada (Fase 7): no container é o hostname.
+            builder.Host.UseSerilog((context, configuration) => configuration
+                .ReadFrom.Configuration(context.Configuration)
+                .Enrich.WithProperty("Instance", Environment.MachineName));
+
+            // Tracing distribuído (Fase 7): spans do request HTTP + publish/process do Kafka (KafkaTracing),
+            // exportados via OTLP para o próprio Seq — logs e traces lado a lado, ligados pelo TraceId.
+            var otlpTracesEndpoint = builder.Configuration["OpenTelemetry:OtlpTracesEndpoint"]
+                ?? "http://localhost:5341/ingest/otlp/v1/traces";
+            builder.Services.AddOpenTelemetry()
+                .ConfigureResource(resource => resource.AddService(
+                    serviceName: "DesafioKafkaAPI",
+                    serviceInstanceId: Environment.MachineName))
+                .WithTracing(tracing => tracing
+                    .AddSource(KafkaTracing.SourceName)
+                    .AddAspNetCoreInstrumentation()
+                    .AddOtlpExporter(options =>
+                    {
+                        options.Endpoint = new Uri(otlpTracesEndpoint);
+                        options.Protocol = OtlpExportProtocol.HttpProtobuf;
+                    }));
 
             // Add services to the container.
 
@@ -27,7 +50,10 @@ namespace DesafioKafkaAPI
             builder.Services.AddScoped<IOrderRepository, OrderRepository>();
             builder.Services.AddSingleton<IProcessedOrderStore, ProcessedOrderStore>();
 
-            builder.Services.AddSingleton<IKafkaProducer, KafkaProducer>();
+            // Schema Registry (Fase 7): o cliente faz cache dos schemas, então um singleton serve a app toda.
+            builder.Services.AddSingleton<ISchemaRegistryClient>(_ => new CachedSchemaRegistryClient(
+                new SchemaRegistryConfig { Url = builder.Configuration["SchemaRegistry:Url"] ?? "http://localhost:8081" }));
+            builder.Services.AddSingleton(typeof(IKafkaProducer<>), typeof(KafkaProducer<>));
             builder.Services.AddHostedService<NotificacaoConsumer>();
             builder.Services.AddHostedService<EstoqueConsumer>();
             builder.Services.AddHostedService<PagamentoConsumer>();

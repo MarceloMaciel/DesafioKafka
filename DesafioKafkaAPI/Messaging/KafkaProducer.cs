@@ -1,15 +1,18 @@
+using System.Diagnostics;
 using Confluent.Kafka;
+using Confluent.SchemaRegistry;
+using Confluent.SchemaRegistry.Serdes;
 
 namespace DesafioKafkaAPI.Messaging
 {
-    // Evolução do KafkaProducer do KafkaEstudoInicial: <Null,string> vira <string,string>
-    // (chave = OrderId, valor = JSON), com Acks.All + idempotência do producer (ver brief §3.3).
-    public class KafkaProducer : IKafkaProducer, IDisposable
+    // Evolução do KafkaProducer do KafkaEstudoInicial: <Null,string> virou <string,string> na Fase 2
+    // e, na Fase 7, <string, TValue> com o valor em Avro (Schema Registry) — ver brief §3.3 e §3.12.
+    public class KafkaProducer<TValue> : IKafkaProducer<TValue>, IDisposable
     {
-        private readonly IProducer<string, string> _producer;
-        private readonly ILogger<KafkaProducer> _logger;
+        private readonly IProducer<string, TValue> _producer;
+        private readonly ILogger<KafkaProducer<TValue>> _logger;
 
-        public KafkaProducer(IConfiguration configuration, ILogger<KafkaProducer> logger)
+        public KafkaProducer(IConfiguration configuration, ISchemaRegistryClient schemaRegistry, ILogger<KafkaProducer<TValue>> logger)
         {
             _logger = logger;
 
@@ -25,32 +28,49 @@ namespace DesafioKafkaAPI.Messaging
                 MessageTimeoutMs = 10000
             };
 
-            _producer = new ProducerBuilder<string, string>(config).Build();
+            // O AvroSerializer registra o schema no Schema Registry na primeira publicação (subject
+            // "<tópico>-value") e prefixa cada mensagem com o id do schema: o valor no tópico fica binário e
+            // pequeno, e o consumer descobre o schema pelo id. Sem Schema Registry no ar, publicar falha.
+            _producer = new ProducerBuilder<string, TValue>(config)
+                .SetValueSerializer(new AvroSerializer<TValue>(schemaRegistry))
+                .Build();
         }
 
         public async Task PublishAsync(
             string topic,
             string key,
-            string value,
+            TValue value,
             IReadOnlyDictionary<string, string>? headers = null,
             CancellationToken cancellationToken = default)
         {
-            var message = new Message<string, string> { Key = key, Value = value };
+            var message = new Message<string, TValue> { Key = key, Value = value, Headers = new Headers() };
 
             if (headers is not null)
             {
-                message.Headers = new Headers();
                 foreach (var (headerKey, headerValue) in headers)
                 {
                     message.Headers.Add(headerKey, System.Text.Encoding.UTF8.GetBytes(headerValue));
                 }
             }
 
-            var result = await _producer.ProduceAsync(topic, message, cancellationToken);
+            using var activity = KafkaTracing.StartProduce(topic, key, message.Headers);
 
-            _logger.LogInformation(
-                "Mensagem publicada em {Topic} partição {Partition} offset {Offset} chave {Key}",
-                result.Topic, result.Partition.Value, result.Offset.Value, key);
+            try
+            {
+                var result = await _producer.ProduceAsync(topic, message, cancellationToken);
+
+                activity?.SetTag("messaging.destination.partition.id", result.Partition.Value.ToString());
+                activity?.SetTag("messaging.kafka.offset", result.Offset.Value);
+
+                _logger.LogInformation(
+                    "Mensagem publicada em {Topic} partição {Partition} offset {Offset} chave {Key}",
+                    result.Topic, result.Partition.Value, result.Offset.Value, key);
+            }
+            catch (Exception ex)
+            {
+                activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+                throw;
+            }
         }
 
         public void Dispose()

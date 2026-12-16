@@ -1,6 +1,24 @@
-@DesafioKafkaAPI_HostAddress = http://localhost:5261
+### API local (Visual Studio / dotnet run). Rodando em container, troque para http://localhost:5101 (ou 5102, 5103).
+@host = http://localhost:5261
 
-GET {{DesafioKafkaAPI_HostAddress}}/weatherforecast/
+### Pedido normal: passa pelos três consumers
+POST {{host}}/orders
+Content-Type: application/json
+
+{
+  "customerId": 42,
+  "items": [ { "productId": "SKU-1", "quantity": 2 } ]
+}
+
+### Pedido "amaldiçoado": Estoque falha 3 vezes e manda para order-created.DLQ
+POST {{host}}/orders
+Content-Type: application/json
+
+{
+  "customerId": 1,
+  "items": [ { "productId": "SKU-CURSED", "quantity": 1 } ]
+}
+
+### Consulta um pedido salvo (troque pelo orderId devolvido no POST)
+GET {{host}}/orders/00000000-0000-0000-0000-000000000000
 Accept: application/json
-
-###
